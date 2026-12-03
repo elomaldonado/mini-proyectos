@@ -53,6 +53,8 @@ DEFAULT_CONFIG = {
     "idioma": "es",
     # Pitidos al empezar y terminar de grabar.
     "sonidos": True,
+    # Micrófono siempre listo: no se pierde la primera palabra.
+    "microfono_listo": True,
     # Texto que orienta a Whisper (ayuda con puntuación y palabras propias).
     "pista": "Hola, ¿cómo estás? Esto es un dictado por voz en español, con buena ortografía y puntuación.",
     # Limpieza con IA local (Ollama): quita muletillas y corrige errores.
@@ -245,7 +247,9 @@ class Transcriber:
             # El modelo turbo es grande: búsqueda simple para que sea rápido.
             beam_size=1 if "large" in name or "turbo" in name else 5,
             vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 500},
+            # VAD menos estricto: no recorta palabras dichas en voz baja.
+            vad_parameters={"threshold": 0.3, "min_silence_duration_ms": 1000,
+                            "speech_pad_ms": 600},
             initial_prompt=full_prompt or None,
             hotwords=", ".join(vocab) if vocab else None,
             condition_on_previous_text=False,
@@ -292,6 +296,50 @@ CLEAN_EXAMPLES = [
     ("Quiero una app para buscar clientes, o sea, para scrapear de Google Maps negocios.",
      "Quiero una app para buscar clientes, para scrapear negocios de Google Maps."),
 ]
+
+
+FILLERS = {
+    "eh", "em", "emm", "mm", "mmm", "este", "esto", "sea", "pues", "bueno", "tipo",
+    "digamos", "como", "que", "ajá", "aja", "sé", "se", "no", "refiero", "me", "osea",
+    "entonces", "vale", "ok", "okay", "perdon", "perdón", "y", "o", "a", "de", "la", "el", "lo", "en",
+}
+
+
+def _norm(word):
+    import unicodedata
+    w = unicodedata.normalize("NFKD", word.lower())
+    return "".join(c for c in w if c.isalnum())
+
+
+def content_words(text):
+    import re
+    return [w for w in (_norm(x) for x in re.findall(r"\w+", text))
+            if len(w) > 2 and w not in {_norm(f) for f in FILLERS}]
+
+
+def lost_words(original, cleaned):
+    """Palabras con contenido del original que no aparecen en el texto limpio."""
+    kept = set(content_words(cleaned))
+    vocab = {_norm(v) for v in load_vocab()}
+    # Nombres del vocabulario que la IA corrigió ("clodo" → "Claude") explican
+    # una palabra "perdida" cada uno.
+    original_words = set(content_words(original))
+    fixes = sum(1 for v in load_vocab()
+                if _norm(v.split()[0]) in kept and _norm(v.split()[0]) not in original_words)
+    lost = []
+    for w in content_words(original):
+        if w in kept or w in vocab:
+            continue
+        # Tolera correcciones de ortografía (p. ej. "vos" → "voz", "clodo" → "Claude").
+        if any(_similar(w, k) for k in kept):
+            continue
+        lost.append(w)
+    return lost[fixes:]
+
+
+def _similar(a, b):
+    import difflib
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.7
 
 
 class Cleaner:
@@ -368,7 +416,7 @@ class Cleaner:
             if self.ensure_running():
                 self.ensure_model(notify)
                 self._post("/api/generate", {
-                    "model": self.get_cfg()["modelo_limpieza"], "prompt": "", "keep_alive": "60m",
+                    "model": self.get_cfg()["modelo_limpieza"], "prompt": "", "keep_alive": -1,
                 }, 120)
                 log.info("Modelo de limpieza listo")
                 return True
@@ -392,7 +440,7 @@ class Cleaner:
             "model": cfg["modelo_limpieza"],
             "messages": messages,
             "stream": False,
-            "keep_alive": "60m",
+            "keep_alive": -1,
             "options": {"temperature": 0, "num_predict": int(len(text) / 2) + 64},
         }, timeout)
         out = (data.get("message", {}).get("content") or "").strip()
@@ -400,6 +448,10 @@ class Cleaner:
         # Red de seguridad: si la IA cambió demasiado el texto, usa el original.
         if not out or len(out) > len(text) * 1.4 + 20 or len(out) < len(text) * 0.3:
             log.info("Limpieza descartada (cambió demasiado): %r", out)
+            return text
+        lost = lost_words(text, out)
+        if lost:
+            log.info("Limpieza descartada (borró palabras %s): %r", lost, out)
             return text
         return out
 
@@ -409,36 +461,91 @@ class Cleaner:
 # ----------------------------------------------------------------------------
 
 class Recorder:
+    """Graba el micrófono.
+
+    Con siempre_listo=True el micrófono queda abierto y guarda el último medio
+    segundo, para no perder la primera palabra si empiezas a hablar justo al
+    presionar la tecla. (Windows mostrará el ícono de micrófono en uso.)
+    """
+
+    PREROLL_S = 0.5
+    TAIL_S = 0.35
+
     def __init__(self):
         self.stream = None
+        self.lock = threading.Lock()
         self.chunks = []
+        self.preroll = []
+        self.recording = False
         self.started_at = 0.0
+        self.always_on = False
 
-    def start(self):
+    def _callback(self, indata, frames, t, status):
+        chunk = indata.copy()
+        with self.lock:
+            if self.recording:
+                self.chunks.append(chunk)
+            else:
+                self.preroll.append(chunk)
+                total = sum(len(c) for c in self.preroll)
+                while self.preroll and total - len(self.preroll[0]) >= SAMPLE_RATE * self.PREROLL_S:
+                    total -= len(self.preroll.pop(0))
+
+    def _open(self):
         import sounddevice as sd
-        self.chunks = []
-        self.started_at = time.time()
-
-        def cb(indata, frames, t, status):
-            self.chunks.append(indata.copy())
-
         self.stream = sd.InputStream(
-            samplerate=SAMPLE_RATE, channels=1, dtype="float32", callback=cb
+            samplerate=SAMPLE_RATE, channels=1, dtype="float32",
+            blocksize=int(SAMPLE_RATE * 0.05), callback=self._callback,
         )
         self.stream.start()
 
-    def stop(self):
-        import numpy as np
-        duration = time.time() - self.started_at
+    def _close(self):
         if self.stream is not None:
             try:
                 self.stream.stop()
                 self.stream.close()
-            finally:
-                self.stream = None
-        if not self.chunks:
+            except Exception:
+                pass
+            self.stream = None
+
+    def set_always_on(self, enabled):
+        self.always_on = enabled
+        if enabled and self.stream is None:
+            try:
+                self._open()
+            except Exception:
+                log.exception("No pude dejar el micrófono listo")
+        elif not enabled and not self.recording:
+            self._close()
+
+    def start(self):
+        if self.stream is not None and not self.stream.active:
+            self._close()  # p. ej. se desconectaron los audífonos
+        with self.lock:
+            self.chunks = list(self.preroll) if self.stream is not None else []
+            self.preroll = []
+            self.recording = True
+        self.started_at = time.time()
+        if self.stream is None:
+            try:
+                self._open()
+            except Exception:
+                with self.lock:
+                    self.recording = False
+                raise
+
+    def stop(self):
+        import numpy as np
+        duration = time.time() - self.started_at
+        time.sleep(self.TAIL_S)  # la última sílaba suele llegar justo al soltar
+        with self.lock:
+            self.recording = False
+            chunks, self.chunks = self.chunks, []
+        if not self.always_on:
+            self._close()
+        if not chunks:
             return None, duration
-        audio = np.concatenate(self.chunks, axis=0).flatten().astype("float32")
+        audio = np.concatenate(chunks, axis=0).flatten().astype("float32")
         return audio, duration
 
 
@@ -466,7 +573,7 @@ def paste_text(text, keyboard_controller):
     with keyboard_controller.pressed(Key.ctrl):
         keyboard_controller.press("v")
         keyboard_controller.release("v")
-    time.sleep(0.4)
+    time.sleep(1.0)  # las apps web (como Claude) leen el portapapeles con algo de retraso
     if previous is not None:
         try:
             pyperclip.copy(previous)
@@ -559,15 +666,24 @@ class App:
         if not self.matches(key) or not self.recording:
             return
         self.recording = False
-        audio, duration = self.recorder.stop()
+        self.busy = True
         if self.cfg.get("sonidos", True):
             beep(600, 60)
+        # Se termina de grabar en otro hilo para no bloquear el teclado.
+        threading.Thread(target=self._finish, daemon=True).start()
+
+    def _finish(self):
+        try:
+            audio, duration = self.recorder.stop()
+        except Exception:
+            log.exception("Error al detener la grabación")
+            audio, duration = None, 0
         if audio is None or duration < 0.35:
+            self.busy = False
             self.set_state("listo")
             return
-        self.busy = True
         self.set_state("transcribiendo")
-        threading.Thread(target=self._process, args=(audio,), daemon=True).start()
+        self._process(audio)
 
     def _process(self, audio):
         try:
@@ -693,6 +809,11 @@ class App:
             return lambda i: (self.cfg.get("limpieza", True)
                               and self.cfg.get("modelo_limpieza") == model)
 
+        def toggle_mic(icon, item):
+            self.cfg["microfono_listo"] = not self.cfg.get("microfono_listo", True)
+            save_config(self.cfg)
+            self.recorder.set_always_on(self.cfg["microfono_listo"])
+
         def toggle_sounds(icon, item):
             self.cfg["sonidos"] = not self.cfg.get("sonidos", True)
             save_config(self.cfg)
@@ -737,6 +858,8 @@ class App:
                 *[Item(label, set_cleanup(key), checked=cleanup_is(key), radio=True)
                   for key, label in CLEAN_CHOICES]
             )),
+            Item("Micrófono siempre listo (no corta la primera palabra)", toggle_mic,
+                 checked=lambda i: self.cfg.get("microfono_listo", True)),
             Item("Sonidos", toggle_sounds, checked=lambda i: self.cfg.get("sonidos", True)),
             Item("Abrir al encender Windows", toggle_autostart,
                  checked=lambda i: autostart_enabled()),
@@ -755,6 +878,7 @@ class App:
         def setup(icon):
             icon.visible = True
             self.load_model_async(self.cfg.get("modelo", "small"))
+            self.recorder.set_always_on(self.cfg.get("microfono_listo", True))
             if self.cfg.get("limpieza", True):
                 threading.Thread(target=self.cleaner.warm_up, args=(self.notify,),
                                  daemon=True).start()
