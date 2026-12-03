@@ -1,0 +1,29 @@
+﻿SUSURRO - dictado por voz gratis y privado
+==========================================
+
+INSTALAR (una sola vez)
+1. Haz doble clic en INSTALAR.bat
+   Si Windows muestra "Windows protegió tu PC", haz clic en "Más información" y luego en "Ejecutar de todas formas".
+2. Espera de 10 a 30 minutos. Se descarga todo lo necesario (Python, el modelo de voz y Ollama con el modelo de limpieza, unos 2 GB en total).
+3. Cuando diga "¡Listo!", presiona Enter.
+
+USAR
+- Junto al reloj aparece un círculo con un micrófono (si no lo ves, haz clic en la flechita ^).
+    gris = cargando, verde = listo, rojo = escuchando, amarillo = escribiendo
+- Pon el cursor donde quieras escribir (Word, WhatsApp Web, el correo, lo que sea).
+- MANTÉN presionada la tecla Ctrl DERECHA, habla, y suéltala. El texto aparece solo.
+- Haz clic derecho en el ícono para cambiar la tecla, el idioma o la calidad.
+- "Editar mi vocabulario" abre una lista de nombres (Claude, ChatGPT...). Agrega los tuyos,
+  uno por línea, y guarda. Susurro los escribirá bien.
+- "Limpieza con IA" (en el mismo menú) quita muletillas como "eh", "este", "o sea" y corrige
+  errores. Tarda unos segundos más. Si falla, Susurro pega el texto sin limpiar.
+
+BUENO SABER
+- Todo funciona sin internet y nada sale de tu computadora (solo la instalación usa internet).
+- Se abre sola al encender Windows. Puedes apagarlo en el menú del ícono.
+- No escribe dentro de programas abiertos "como administrador".
+- Si algo falla: clic derecho en el ícono > "Abrir carpeta de Susurro" y comparte el archivo susurro.log.
+
+DESINSTALAR
+- Doble clic en DESINSTALAR.bat
+- Ollama se queda instalado; puedes quitarlo desde Configuración > Aplicaciones.
