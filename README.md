@@ -6,3 +6,4 @@ Cada carpeta es un proyecto independiente.
 | Proyecto | Qué hace | Tecnología |
 |---|---|---|
 | [tracker-horas](tracker-horas/) | App Android que cuenta mis horas diarias de trabajo y de mandarín y el dinero ganado, y lo muestra en la pantalla de bloqueo del celular | Kotlin · Android · GitHub Actions |
+| [toma](toma/) | Grabador de pantalla y cámara gratis que guarda los videos en mi computadora, con editor para recortar y exportar en vertical para redes | HTML · JavaScript (un solo archivo) |

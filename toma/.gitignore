@@ -1,0 +1,14 @@
+# Videos grabados (se guardan solo en tu computadora)
+*.webm
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.m4a
+*.wav
+Grabaciones/
+
+# Archivos del sistema
+Thumbs.db
+desktop.ini
+.DS_Store
